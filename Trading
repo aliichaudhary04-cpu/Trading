@@ -1,0 +1,370 @@
+// Trading Simulator Game - app.js
+// Self-contained simulation code
+
+(() => {
+  // Utility
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+  const format = (n) => (n >= 0 ? '$' : '-$') + Math.abs(n).toFixed(2);
+
+  // Initial configuration / seed
+  const DEFAULT_STATE = {
+    day: 0,
+    cash: 100000,
+    holdings: {}, // symbol -> { qty, avgCost }
+    history: [],
+    stocks: [
+      { symbol: 'ALPX', name: 'Alpine Tech', price: 72.5, vol: 0.02, history: [] },
+      { symbol: 'BETA', name: 'Beta Retail', price: 24.2, vol: 0.035, history: [] },
+      { symbol: 'CYBR', name: 'Cybernet', price: 146.0, vol: 0.018, history: [] },
+      { symbol: 'DRPX', name: 'DropX', price: 5.6, vol: 0.08, history: [] },
+      { symbol: 'ENRG', name: 'Enerflow', price: 89.4, vol: 0.03, history: [] }
+    ],
+    news: []
+  };
+
+  // Load / Save
+  const STORAGE_KEY = 'trading-sim-state-v1';
+  const saveState = (s) => localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+  const loadState = () => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch (e) { return null; }
+  };
+
+  // State
+  let state = loadState() || DEFAULT_STATE;
+  // ensure stock objects have history
+  state.stocks.forEach(s => s.history = s.history || []);
+
+  // Simulation control
+  let running = true;
+  let tickInterval = 1000;
+  let timer = null;
+
+  // DOM refs
+  const marketList = $('#marketList');
+  const holdingsList = $('#holdingsList');
+  const historyEl = $('#history');
+  const newsFeed = $('#newsFeed');
+  const cashEl = $('#cash');
+  const holdingsValueEl = $('#holdingsValue');
+  const portfolioValueEl = $('#portfolioValue');
+  const pnlEl = $('#pnl');
+  const dayCounter = $('#dayCounter');
+  const playPauseBtn = $('#playPauseBtn');
+  const stepBtn = $('#stepBtn');
+  const speedSelect = $('#speedSelect');
+  const resetBtn = $('#resetBtn');
+  const symbolSelect = $('#symbolSelect');
+  const qtyInput = $('#qtyInput');
+  const buyBtn = $('#buyBtn');
+  const sellBtn = $('#sellBtn');
+
+  // Helpers
+  function getStock(sym) { return state.stocks.find(s => s.symbol === sym); }
+  function portfolioValue() {
+    const holdingsValue = Object.entries(state.holdings).reduce((acc,[sym,h]) => {
+      const s = getStock(sym);
+      return acc + (h.qty * (s ? s.price : 0));
+    },0);
+    return { holdingsValue, total: state.cash + holdingsValue };
+  }
+
+  // Market simulation: random walk + occasional news events
+  function simulateDay() {
+    state.day += 1;
+    // every day: update price with geometric random walk
+    state.stocks.forEach(s => {
+      // random normal approx
+      const drift = 0; // keep no drift for simplicity
+      const shock = (Math.random() - 0.5) * 2 * s.vol; // [-vol, vol]
+      const changePct = drift + shock;
+      const newPrice = Math.max(0.01, s.price * (1 + changePct));
+      const delta = newPrice - s.price;
+      s.price = Number(newPrice.toFixed(4));
+      // push history limited to 200 points
+      s.history.push({ day: state.day, price: s.price });
+      if (s.history.length > 200) s.history.shift();
+    });
+
+    // occasional event
+    if (Math.random() < 0.18) {
+      generateNewsEvent();
+    } else {
+      // small market-wide micro-movement sometimes
+      if (Math.random() < 0.08) {
+        const impact = (Math.random() - 0.5) * 0.05; // +/-5%
+        const target = state.stocks[Math.floor(Math.random() * state.stocks.length)];
+        target.price = Number(Math.max(0.01, target.price * (1 + impact)).toFixed(4));
+        target.history.push({ day: state.day, price: target.price });
+      }
+    }
+
+    // Save state
+    saveState(state);
+  }
+
+  function generateNewsEvent() {
+    // pick a target stock and an event type
+    const s = state.stocks[Math.floor(Math.random() * state.stocks.length)];
+    const isGood = Math.random() < 0.6;
+    const magnitude = 0.06 + Math.random() * 0.18; // 6% - 24%
+    const direction = isGood ? 1 : -1;
+    const change = 1 + direction * magnitude;
+    s.price = Number(Math.max(0.01, s.price * change).toFixed(4));
+    s.history.push({ day: state.day, price: s.price });
+
+    const headline = isGood
+      ? `${s.name} (${s.symbol}) beats estimates — stock jumps ${(magnitude*100).toFixed(0)}%`
+      : `${s.name} (${s.symbol}) misses expectations — stock falls ${(magnitude*100).toFixed(0)}%`;
+
+    const newsItem = {
+      day: state.day,
+      symbol: s.symbol,
+      headline,
+      impact: (direction * magnitude)
+    };
+    state.news.unshift(newsItem);
+    if (state.news.length > 50) state.news.pop();
+  }
+
+  // UI rendering
+  function renderMarket() {
+    marketList.innerHTML = '';
+    state.stocks.forEach(s => {
+      const prev = s.history.length >= 2 ? s.history[s.history.length - 2].price : s.price;
+      const change = s.price - prev;
+      const pct = prev ? (change / prev * 100) : 0;
+      const item = document.createElement('div');
+      item.className = 'item';
+      item.innerHTML = `
+        <div>
+          <div class="symbol">${s.symbol}</div>
+          <div class="small">${s.name}</div>
+        </div>
+        <div style="text-align:right">
+          <div class="price ${change>=0?'up':'down'}">${format(s.price)}</div>
+          <div class="small ${change>=0?'up':'down'}">${change>=0?'+':''}${change.toFixed(2)} (${pct>=0?'+':''}${pct.toFixed(2)}%)</div>
+        </div>
+      `;
+      item.addEventListener('click', () => {
+        symbolSelect.value = s.symbol;
+      });
+      marketList.appendChild(item);
+    });
+  }
+
+  function renderHoldings() {
+    holdingsList.innerHTML = '';
+    const entries = Object.entries(state.holdings);
+    if (entries.length === 0) {
+      holdingsList.innerHTML = '<div class="small">No holdings</div>';
+      return;
+    }
+    entries.forEach(([sym,h]) => {
+      const s = getStock(sym);
+      const currentVal = (s ? s.price : 0) * h.qty;
+      const pnl = currentVal - (h.avgCost * h.qty);
+      const item = document.createElement('div');
+      item.className = 'item';
+      item.innerHTML = `
+        <div>
+          <div class="symbol">${sym} &times; ${h.qty}</div>
+          <div class="small">Avg ${format(h.avgCost)} • Market ${format(s ? s.price : 0)}</div>
+        </div>
+        <div style="text-align:right">
+          <div class="${pnl>=0?'price up':'price down'}">${format(currentVal)}</div>
+          <div class="small ${pnl>=0?'up':'down'}">${format(pnl)}</div>
+        </div>
+      `;
+      holdingsList.appendChild(item);
+    });
+  }
+
+  function renderSummary() {
+    const pv = portfolioValue();
+    cashEl.textContent = format(state.cash);
+    holdingsValueEl.textContent = format(pv.holdingsValue);
+    portfolioValueEl.textContent = format(pv.total);
+    const invested = Object.values(state.holdings).reduce((a,b)=>a + (b.qty*b.avgCost),0);
+    pnlEl.textContent = format(pv.total - (100000)); // relative to starting cash
+    dayCounter.textContent = `Day: ${state.day}`;
+  }
+
+  function renderHistory() {
+    historyEl.innerHTML = '';
+    if (state.history.length === 0) {
+      historyEl.innerHTML = '<div class="small">No trades yet</div>';
+      return;
+    }
+    state.history.slice().reverse().forEach(tr => {
+      const item = document.createElement('div');
+      item.className = 'historyItem';
+      item.innerHTML = `
+        <div>
+          <div class="small">${tr.day} • ${tr.side} ${tr.qty} ${tr.symbol}</div>
+          <div class="small">${tr.reason || ''}</div>
+        </div>
+        <div style="text-align:right">
+          <div>${format(tr.price)}</div>
+          <div class="small">${format(tr.qty*tr.price)}</div>
+        </div>
+      `;
+      historyEl.appendChild(item);
+    });
+  }
+
+  function renderNews() {
+    newsFeed.innerHTML = '';
+    if (state.news.length === 0) {
+      newsFeed.innerHTML = '<div class="small">No events</div>';
+      return;
+    }
+    state.news.slice(0,50).forEach(n => {
+      const el = document.createElement('div');
+      el.className = 'newsItem';
+      el.innerHTML = `
+        <div><strong>${n.headline}</strong></div>
+        <div class="small">Day ${n.day} • ${n.symbol}</div>
+      `;
+      newsFeed.appendChild(el);
+    });
+  }
+
+  function renderSymbolSelect() {
+    symbolSelect.innerHTML = '';
+    state.stocks.forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = s.symbol;
+      opt.textContent = `${s.symbol} — ${s.name}`;
+      symbolSelect.appendChild(opt);
+    });
+  }
+
+  function renderAll() {
+    renderMarket();
+    renderHoldings();
+    renderSummary();
+    renderHistory();
+    renderNews();
+    renderSymbolSelect();
+  }
+
+  // Trades
+  function executeTrade(side, symbol, qty) {
+    qty = Math.floor(qty);
+    if (!qty || qty <= 0) {
+      alert('Quantity must be at least 1');
+      return;
+    }
+    const stock = getStock(symbol);
+    if (!stock) { alert('Unknown symbol'); return; }
+    const price = stock.price;
+    const cost = price * qty;
+    if (side === 'BUY') {
+      if (cost > state.cash) {
+        alert('Insufficient cash');
+        return;
+      }
+      // update holdings
+      if (!state.holdings[symbol]) {
+        state.holdings[symbol] = { qty: 0, avgCost: 0 };
+      }
+      const h = state.holdings[symbol];
+      const newQty = h.qty + qty;
+      const newAvg = ((h.avgCost * h.qty) + cost) / newQty;
+      h.qty = newQty;
+      h.avgCost = newAvg;
+      state.cash -= cost;
+    } else if (side === 'SELL') {
+      const h = state.holdings[symbol];
+      if (!h || h.qty < qty) {
+        alert('Insufficient shares to sell');
+        return;
+      }
+      h.qty -= qty;
+      state.cash += cost;
+      if (h.qty === 0) delete state.holdings[symbol];
+    }
+
+    const tr = {
+      day: state.day,
+      side,
+      symbol,
+      qty,
+      price,
+      reason: side === 'BUY' ? 'Market buy' : 'Market sell'
+    };
+    state.history.push(tr);
+    saveState(state);
+    renderAll();
+  }
+
+  // Controls and events
+  playPauseBtn.addEventListener('click', () => {
+    running = !running;
+    playPauseBtn.textContent = running ? 'Pause' : 'Play';
+    if (running) startTimer(); else stopTimer();
+  });
+
+  stepBtn.addEventListener('click', () => {
+    simulateDay();
+    renderAll();
+  });
+
+  speedSelect.addEventListener('change', (e) => {
+    tickInterval = Number(e.target.value);
+    if (running) {
+      stopTimer();
+      startTimer();
+    }
+  });
+
+  resetBtn.addEventListener('click', () => {
+    if (!confirm('Reset the simulation? This will clear all progress.')) return;
+    localStorage.removeItem(STORAGE_KEY);
+    state = JSON.parse(JSON.stringify(DEFAULT_STATE));
+    state.stocks.forEach(s => s.history = []);
+    saveState(state);
+    renderAll();
+  });
+
+  buyBtn.addEventListener('click', () => {
+    const sym = symbolSelect.value;
+    const qty = Number(qtyInput.value) || 0;
+    executeTrade('BUY', sym, qty);
+  });
+
+  sellBtn.addEventListener('click', () => {
+    const sym = symbolSelect.value;
+    const qty = Number(qtyInput.value) || 0;
+    executeTrade('SELL', sym, qty);
+  });
+
+  function startTimer() {
+    stopTimer();
+    timer = setInterval(() => {
+      simulateDay();
+      renderAll();
+    }, tickInterval);
+  }
+  function stopTimer() {
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  // initialize
+  renderAll();
+  if (running) startTimer();
+
+  // Expose for debugging on window
+  window.tradingSim = {
+    getState: () => state,
+    step: () => { simulateDay(); renderAll(); },
+    buy: (sym, qty) => executeTrade('BUY', sym, qty),
+    sell: (sym, qty) => executeTrade('SELL', sym, qty),
+    reset: () => { localStorage.removeItem(STORAGE_KEY); location.reload(); }
+  };
+})();
